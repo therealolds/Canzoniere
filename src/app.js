@@ -1,5 +1,8 @@
 import { parseSong, renderSong, plainLyrics, songToText, escapeHtml, transposeChord } from './chordpro.js';
 import { mountTuner } from './tuner.js';
+import {
+  CATEGORIES, convertText, slugify, buildCho, songEntry, lint, openPdf,
+} from './importer.js';
 
 // ---- Category display config -------------------------------------------------
 const CATEGORY_LABELS = {
@@ -602,6 +605,11 @@ function renderUtilities() {
         <span class="tool-text"><strong>Esporta canzoni</strong>
         <small>Seleziona dei canti ed esporta i testi, con o senza accordi.</small></span>
       </a>
+      <a class="tool-card" href="#/import">
+        <span class="tool-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M12 10v7M9 14l3 3 3-3" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+        <span class="tool-text"><strong>Importa canzone</strong>
+        <small>Incolla un testo con accordi o apri un PDF, correggi e scarica il file da aggiungere.</small></span>
+      </a>
     </div>
   </section>`;
   window.scrollTo(0, 0);
@@ -730,6 +738,453 @@ function renderExport() {
   window.scrollTo(0, 0);
 }
 
+function downloadFile(name, text, type) {
+  const url = URL.createObjectURL(new Blob([text], { type: `${type};charset=utf-8` }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+// Paste a song from a chord site or pick it out of a PDF, fix it by hand,
+// then download it as songs.json entries (or a .cho) to add to the repo.
+// The work in progress is kept in localStorage, so a reload loses nothing.
+function renderImport() {
+  const emptyFields = () => ({ title: '', subtitle: '', categories: [], key: '', explicit: false, slug: '' });
+  const saved = loadPref('importDraft', null) || {};
+  const draft = {
+    source: '', body: '', dirty: false, touched: {}, list: [],
+    ...saved,
+    fields: { ...emptyFields(), ...saved.fields },
+  };
+  const save = () => savePref('importDraft', draft);
+  let pdf = null;
+  let pdfPages = [];
+
+  const catBoxes = CATEGORIES.map((c) => `<label class="im-cat">
+    <input type="checkbox" value="${c}" /> ${escapeHtml(c)}</label>`).join('');
+
+  app.innerHTML = `<section class="page import">
+    <a class="back" href="#/utilities">‹ Strumenti</a>
+    <h1>Importa canzone</h1>
+
+    <h2 class="tuner-sub">1 · Testo</h2>
+    <div class="im-tabs" role="tablist">
+      <button class="im-tab active" data-tab="paste" role="tab">Incolla testo</button>
+      <button class="im-tab" data-tab="pdf" role="tab">Da PDF</button>
+    </div>
+    <div class="im-panel" data-panel="paste">
+      <textarea id="im-source" class="ex-out im-source" spellcheck="false" placeholder="Incolla qui il testo con gli accordi sopra le parole, come lo copi dai siti di accordi (italiani o inglesi: Do, La-, Sol7 oppure C, Am, G7). Va bene anche un testo già in ChordPro ([DO]parole)."></textarea>
+      <p class="hint">Righe come «Rit.», «[Chorus]», «Strofa 2» vengono riconosciute: il ritornello è segnato una volta sola e poi richiamato.</p>
+    </div>
+    <div class="im-panel" data-panel="pdf" hidden>
+      <div class="im-row">
+        <label class="ctl im-file">Scegli file…<input type="file" id="im-file" accept=".pdf,.txt,.cho,application/pdf,text/plain" hidden /></label>
+        <label class="im-inline">Colonne
+          <select id="im-cols" class="im-input small">
+            <option value="auto">automatico</option><option value="1">una</option><option value="2">due</option>
+          </select>
+        </label>
+      </div>
+      <p id="im-pdf-status" class="hint">Ogni PDF è impaginato a modo suo: il testo estratto va controllato, ma accordi e parole restano allineati. Serve la connessione la prima volta.</p>
+      <div id="im-pdf-box" hidden>
+        <input id="im-pdf-search" class="ex-search" type="search" placeholder="Cerca nel PDF (titolo o testo)…" autocomplete="off" />
+        <div id="im-pages" class="ex-list"></div>
+        <div class="ex-actions">
+          <button id="im-pdf-use" class="ctl primary">Usa le pagine scelte</button>
+          <span class="hint">Il testo finisce in «Incolla testo», dove puoi togliere quello che non serve.</span>
+        </div>
+      </div>
+    </div>
+
+    <h2 class="tuner-sub">2 · Dati</h2>
+    <div class="im-grid">
+      <label>Titolo <input id="im-title" class="im-input" data-field="title" autocomplete="off" /></label>
+      <label>Autore <input id="im-subtitle" class="im-input" data-field="subtitle" autocomplete="off" placeholder="facoltativo" /></label>
+      <label>Tono <input id="im-key" class="im-input" data-field="key" autocomplete="off" placeholder="es. LA (facoltativo)" /></label>
+      <label>Nome file <input id="im-slug" class="im-input" data-field="slug" autocomplete="off" spellcheck="false" /></label>
+    </div>
+    <div class="im-cats" id="im-cats">${catBoxes}
+      <label class="im-cat im-explicit"><input type="checkbox" id="im-explicit" /> riservata</label>
+    </div>
+    <p id="im-meta-hint" class="hint"></p>
+
+    <h2 class="tuner-sub">3 · Correggi</h2>
+    <div class="im-tools">
+      <button class="ctl small" data-act="chorus" title="Seleziona le righe del ritornello">Segna ritornello</button>
+      <button class="ctl small" data-act="rit" title="Ripete qui il ritornello">+ Rit.</button>
+      <button class="ctl small" data-act="comment">+ Nota</button>
+      <button class="ctl small" id="im-reconvert">Riconverti dal testo</button>
+    </div>
+    <textarea id="im-body" class="ex-out im-body" spellcheck="false" placeholder="Qui compare la canzone in ChordPro: [DO]accordo prima della sillaba. Puoi correggerla a mano."></textarea>
+    <ul id="im-warn" class="im-warn"></ul>
+    <div class="im-preview">
+      <div class="im-preview-head">Anteprima</div>
+      <div id="im-preview" class="song-body"></div>
+    </div>
+
+    <h2 class="tuner-sub">4 · Scarica</h2>
+    <div class="ex-actions">
+      <button id="im-add" class="ctl primary">Aggiungi alla lista</button>
+      <button id="im-new" class="ctl">Nuova canzone</button>
+    </div>
+    <div id="im-list" class="im-list"></div>
+    <div class="ex-actions">
+      <button id="im-json" class="ctl">Scarica JSON</button>
+      <button id="im-cho" class="ctl">Scarica .cho</button>
+      <button id="im-copy" class="ctl">Copia JSON</button>
+      <span id="im-status" class="hint"></span>
+    </div>
+    <p class="hint">Il JSON contiene le canzoni della lista (o quella aperta, se la lista è vuota) nel formato di
+    <code>songs.json</code>. Per aggiungerle al canzoniere mettilo nella cartella del progetto e lancia
+    <code>py scripts/add_songs.py canzoni-nuove.json</code>: crea i file in <code>songs/</code> e rigenera l'indice.</p>
+  </section>`;
+
+  const $ = (sel) => app.querySelector(sel);
+  const sourceEl = $('#im-source');
+  const bodyEl = $('#im-body');
+  const statusEl = $('#im-status');
+  const fieldEls = [...app.querySelectorAll('[data-field]')];
+  const catEls = [...app.querySelectorAll('#im-cats input[value]')];
+  const explicitEl = $('#im-explicit');
+
+  const currentEntry = () => songEntry(draft.fields, draft.body);
+  const hasSong = () => draft.fields.title.trim() && draft.body.trim();
+
+  function showFields() {
+    for (const el of fieldEls) el.value = draft.fields[el.dataset.field];
+    if (!draft.touched.slug) $('#im-slug').value = slugify(draft.fields.title);
+    for (const el of catEls) el.checked = draft.fields.categories.includes(el.value);
+    explicitEl.checked = draft.fields.explicit;
+  }
+
+  function updateMetaHint() {
+    const slug = draft.fields.slug || slugify(draft.fields.title);
+    const msgs = [];
+    if (!draft.fields.title.trim()) msgs.push('Manca il titolo.');
+    if (!draft.fields.categories.length) msgs.push('Scegli almeno una categoria.');
+    if (slug && state.bySlug.has(slug)) {
+      msgs.push(`C'è già «${state.bySlug.get(slug).title}» con questo nome file: cambialo, o la sostituiresti.`);
+    }
+    $('#im-meta-hint').textContent = msgs.join(' ');
+  }
+
+  function updatePreview() {
+    let html;
+    try {
+      html = renderSong(parseSong(draft.body), { showChords: true });
+    } catch {
+      html = '<p class="empty">Impossibile leggere il ChordPro.</p>';
+    }
+    $('#im-preview').innerHTML = html || '<p class="hint">Niente da mostrare.</p>';
+    const warnings = lint(draft.body);
+    $('#im-warn').innerHTML = warnings.map((w) => `<li><button class="im-warn-line" data-line="${w.line}">riga ${w.line}</button> ${escapeHtml(w.msg)}</li>`).join('');
+    $('#im-reconvert').hidden = !draft.dirty;
+  }
+
+  // Fill the fields the text itself names, unless typed by hand already.
+  function applyMeta(meta) {
+    for (const [k, v] of Object.entries(meta)) {
+      if (draft.touched[k] || v === undefined) continue;
+      if (k === 'categories') draft.fields.categories = v.filter((c) => CATEGORIES.includes(c));
+      else draft.fields[k] = v;
+    }
+    showFields();
+  }
+
+  function convert() {
+    const { meta, body } = convertText(draft.source);
+    draft.body = body;
+    draft.dirty = false;
+    bodyEl.value = body;
+    applyMeta(meta);
+    updateMetaHint();
+    updatePreview();
+    save();
+  }
+
+  let timer = null;
+  sourceEl.addEventListener('input', () => {
+    draft.source = sourceEl.value;
+    clearTimeout(timer);
+    // Never overwrite corrections made by hand: then it takes the button.
+    timer = setTimeout(() => (draft.dirty ? (updatePreview(), save()) : convert()), 250);
+  });
+  $('#im-reconvert').addEventListener('click', () => {
+    if (confirm('Rigenerare il ChordPro dal testo? Le correzioni fatte a mano si perdono.')) convert();
+  });
+  bodyEl.addEventListener('input', () => {
+    draft.body = bodyEl.value;
+    draft.dirty = true;
+    clearTimeout(timer);
+    timer = setTimeout(() => { updatePreview(); save(); }, 200);
+  });
+
+  for (const el of fieldEls) {
+    el.addEventListener('input', () => {
+      draft.fields[el.dataset.field] = el.dataset.field === 'slug' ? slugify(el.value) : el.value;
+      draft.touched[el.dataset.field] = el.value !== '';
+      if (el.dataset.field === 'title' && !draft.touched.slug) $('#im-slug').value = slugify(el.value);
+      updateMetaHint();
+      save();
+    });
+  }
+  $('#im-slug').addEventListener('change', (e) => { e.target.value = draft.fields.slug || slugify(draft.fields.title); });
+  for (const el of catEls) {
+    el.addEventListener('change', () => {
+      draft.fields.categories = catEls.filter((c) => c.checked).map((c) => c.value);
+      draft.touched.categories = true;
+      updateMetaHint();
+      save();
+    });
+  }
+  explicitEl.addEventListener('change', () => {
+    draft.fields.explicit = explicitEl.checked;
+    draft.touched.explicit = true;
+    save();
+  });
+
+  // ---- Editor helpers
+  // Replace bodyEl[start, end) keeping the browser's undo (Ctrl+Z) working.
+  function replaceRange(start, end, text) {
+    bodyEl.focus();
+    bodyEl.setSelectionRange(start, end);
+    if (!document.execCommand('insertText', false, text)) bodyEl.setRangeText(text, start, end, 'end');
+    bodyEl.dispatchEvent(new Event('input'));
+  }
+  function lineBounds() {
+    const v = bodyEl.value;
+    const start = v.lastIndexOf('\n', bodyEl.selectionStart - 1) + 1;
+    let end = v.indexOf('\n', Math.max(bodyEl.selectionEnd - (bodyEl.selectionEnd > bodyEl.selectionStart ? 1 : 0), start));
+    if (end === -1) end = v.length;
+    return { start, end };
+  }
+  app.querySelectorAll('[data-act]').forEach((btn) => btn.addEventListener('click', () => {
+    const { start, end } = lineBounds();
+    const v = bodyEl.value;
+    if (btn.dataset.act === 'chorus') {
+      if (bodyEl.selectionStart === bodyEl.selectionEnd) {
+        statusEl.textContent = 'Seleziona prima le righe del ritornello.';
+        return;
+      }
+      replaceRange(start, end, `{start_of_chorus}\n${v.slice(start, end).replace(/^\n+|\n+$/g, '')}\n{end_of_chorus}`);
+    } else {
+      const line = btn.dataset.act === 'rit' ? '{comment: Rit.}' : '{comment: }';
+      replaceRange(start, start, `${line}\n`);
+      if (btn.dataset.act === 'comment') bodyEl.setSelectionRange(start + 10, start + 10);
+    }
+    statusEl.textContent = '';
+  }));
+  $('#im-warn').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-line]');
+    if (!btn) return;
+    const lines = bodyEl.value.split('\n');
+    const n = Number(btn.dataset.line) - 1;
+    const start = lines.slice(0, n).reduce((a, l) => a + l.length + 1, 0);
+    bodyEl.focus();
+    bodyEl.setSelectionRange(start, start + (lines[n] || '').length);
+  });
+
+  // ---- Source tabs
+  const setTab = (tab) => {
+    app.querySelectorAll('.im-tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+    app.querySelectorAll('.im-panel').forEach((p) => { p.hidden = p.dataset.panel !== tab; });
+  };
+  app.querySelectorAll('.im-tab').forEach((b) => b.addEventListener('click', () => setTab(b.dataset.tab)));
+
+  // ---- PDF
+  const pdfStatus = $('#im-pdf-status');
+  const pagesEl = $('#im-pages');
+  function renderPages() {
+    const q = normalize($('#im-pdf-search').value.trim());
+    const shown = pdfPages.filter((p) => !q || p.search.includes(q));
+    pagesEl.innerHTML = shown.length ? shown.map((p) => `<label class="ex-item">
+      <input type="checkbox" data-page="${p.n}"${p.checked ? ' checked' : ''} />
+      <span class="song-sub">p. ${p.n}</span>
+      <span class="song-title">${escapeHtml(p.title || p.first || '(pagina senza testo)')}</span>
+    </label>`).join('') : '<p class="empty">Nessuna pagina trovata.</p>';
+  }
+  async function readPages() {
+    pdfPages = [];
+    $('#im-pdf-box').hidden = true;
+    for (let i = 1; i <= pdf.pages; i++) {
+      pdfStatus.textContent = `Leggo la pagina ${i} di ${pdf.pages}…`;
+      const pg = await pdf.page(i, $('#im-cols').value);
+      pdfPages.push({ n: i, ...pg, search: normalize(pg.text), checked: false });
+    }
+    const empty = pdfPages.every((p) => !p.text.trim());
+    pdfStatus.textContent = empty
+      ? 'Questo PDF non contiene testo (è una scansione?): non si può importare così.'
+      : `${pdf.pages} pagin${pdf.pages === 1 ? 'a' : 'e'}. Scegli quelle della canzone.`;
+    if (pdf.pages === 1) pdfPages[0].checked = true;
+    $('#im-pdf-box').hidden = empty;
+    renderPages();
+  }
+  $('#im-file').addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!/\.pdf$/i.test(file.name) && file.type !== 'application/pdf') {
+      sourceEl.value = draft.source = await file.text();
+      setTab('paste');
+      convert();
+      return;
+    }
+    pdfStatus.textContent = 'Apro il PDF…';
+    try {
+      pdf = await openPdf(file);
+      await readPages();
+    } catch (err) {
+      pdf = null;
+      pdfStatus.textContent = err.message || 'Impossibile leggere il PDF.';
+    }
+  });
+  $('#im-cols').addEventListener('change', async () => {
+    if (!pdf) return;
+    const checked = new Set(pdfPages.filter((p) => p.checked).map((p) => p.n));
+    await readPages();
+    pdfPages.forEach((p) => { p.checked = checked.has(p.n); });
+    renderPages();
+  });
+  $('#im-pdf-search').addEventListener('input', renderPages);
+  pagesEl.addEventListener('change', (e) => {
+    const p = pdfPages.find((x) => x.n === Number(e.target.dataset.page));
+    if (p) p.checked = e.target.checked;
+  });
+  $('#im-pdf-use').addEventListener('click', () => {
+    const chosen = pdfPages.filter((p) => p.checked);
+    if (!chosen.length) { pdfStatus.textContent = 'Scegli almeno una pagina.'; return; }
+    if (draft.dirty && !confirm('Sostituire la canzone aperta? Le correzioni fatte a mano si perdono.')) return;
+    sourceEl.value = draft.source = chosen.map((p) => p.text).join('\n\n');
+    // The biggest text on the first page is most likely the title.
+    if (!draft.touched.title && chosen[0].title) {
+      draft.fields.title = chosen[0].title;
+      const t = normalize(chosen[0].title);
+      const lines = draft.source.split('\n');
+      const at = lines.findIndex((l) => normalize(l.trim()) === t);
+      if (at !== -1) sourceEl.value = draft.source = lines.filter((_, i) => i !== at).join('\n').replace(/^\n+/, '');
+    }
+    setTab('paste');
+    convert();
+    sourceEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+
+  // ---- List + downloads
+  function renderList() {
+    $('#im-list').innerHTML = draft.list.length
+      ? `<div class="ex-list">${draft.list.map((s, i) => `<div class="ex-item">
+          <span class="song-title">${escapeHtml(s.title)}</span>
+          <span class="song-sub">${escapeHtml(s.slug)}.cho</span>
+          <span class="im-item-actions">
+            <button class="ctl small" data-edit="${i}">Modifica</button>
+            <button class="ctl small" data-del="${i}" aria-label="Togli dalla lista">×</button>
+          </span>
+        </div>`).join('')}</div>`
+      : '';
+  }
+  function loadEntry(s) {
+    const { meta, body } = convertText(s.body);
+    draft.fields = { ...emptyFields(), ...meta, slug: s.slug, categories: s.categories, explicit: s.explicit };
+    draft.touched = { title: true, slug: true, categories: true, subtitle: true, key: true, explicit: true };
+    draft.source = '';
+    draft.body = body;
+    draft.dirty = true;
+    sourceEl.value = '';
+    bodyEl.value = body;
+    showFields();
+    updateMetaHint();
+    updatePreview();
+  }
+  function clearSong() {
+    draft.fields = emptyFields();
+    draft.touched = {};
+    draft.source = draft.body = '';
+    draft.dirty = false;
+    sourceEl.value = bodyEl.value = '';
+    showFields();
+    updateMetaHint();
+    updatePreview();
+  }
+  $('#im-list').addEventListener('click', (e) => {
+    const edit = e.target.closest('[data-edit]');
+    const del = e.target.closest('[data-del]');
+    if (edit) {
+      if (hasSong() && !confirm('Aprire questa canzone? Quella aperta ora, se non l\'hai aggiunta, si perde.')) return;
+      const [s] = draft.list.splice(Number(edit.dataset.edit), 1);
+      loadEntry(s);
+      bodyEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } else if (del) {
+      draft.list.splice(Number(del.dataset.del), 1);
+    } else return;
+    renderList();
+    save();
+  });
+  function check() {
+    if (!draft.fields.title.trim()) return 'Manca il titolo.';
+    if (!draft.body.trim()) return 'Manca il testo.';
+    if (!draft.fields.categories.length) return 'Scegli almeno una categoria.';
+    return '';
+  }
+  $('#im-add').addEventListener('click', () => {
+    const err = check();
+    if (err) { statusEl.textContent = err; return; }
+    const entry = currentEntry();
+    const i = draft.list.findIndex((s) => s.slug === entry.slug);
+    if (i !== -1) draft.list[i] = entry; else draft.list.push(entry);
+    clearSong();
+    renderList();
+    save();
+    statusEl.textContent = `Aggiunta: ${entry.title} ✓`;
+    sourceEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+  $('#im-new').addEventListener('click', () => {
+    if (hasSong() && !confirm('Svuotare la canzone aperta? Se non l\'hai aggiunta alla lista si perde.')) return;
+    clearSong();
+    save();
+  });
+  // The list, or else the song being edited.
+  function songsToExport() {
+    if (draft.list.length) return draft.list;
+    const err = check();
+    if (err) { statusEl.textContent = err; return null; }
+    return [currentEntry()];
+  }
+  $('#im-json').addEventListener('click', () => {
+    const songs = songsToExport();
+    if (!songs) return;
+    downloadFile(songs.length === 1 ? `${songs[0].slug}.json` : 'canzoni-nuove.json',
+      JSON.stringify(songs, null, 1), 'application/json');
+    statusEl.textContent = `Scaricat${songs.length === 1 ? 'a 1 canzone' : `e ${songs.length} canzoni`} ✓`;
+  });
+  $('#im-copy').addEventListener('click', async () => {
+    const songs = songsToExport();
+    if (!songs) return;
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(songs, null, 1));
+      statusEl.textContent = 'JSON copiato negli appunti ✓';
+    } catch {
+      statusEl.textContent = 'Il browser non permette di copiare: usa «Scarica JSON».';
+    }
+  });
+  $('#im-cho').addEventListener('click', () => {
+    const err = check();
+    if (err) { statusEl.textContent = err; return; }
+    const entry = currentEntry();
+    downloadFile(`${entry.slug}.cho`, buildCho(draft.fields, draft.body), 'text/plain');
+    statusEl.textContent = `Scaricato ${entry.slug}.cho ✓`;
+  });
+
+  sourceEl.value = draft.source;
+  bodyEl.value = draft.body;
+  showFields();
+  updateMetaHint();
+  updatePreview();
+  renderList();
+  pageCleanup = () => clearTimeout(timer);
+  window.scrollTo(0, 0);
+}
+
 // ---- Router ------------------------------------------------------------------
 // Some pages (e.g. the tuner) hold resources (mic, audio) that must be released
 // when navigating away.
@@ -753,6 +1208,7 @@ function router() {
   else if (hash === '#/utilities') renderUtilities();
   else if (hash === '#/tuner') renderTuner();
   else if (hash === '#/export') renderExport();
+  else if (hash === '#/import') renderImport();
   else if (hash === '#/info') renderInfo();
   else {
     renderHome(searchInput.value);

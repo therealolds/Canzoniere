@@ -1,5 +1,5 @@
 // Simple offline cache for the songbook. Bump CACHE when app files change.
-const CACHE = 'canzoniere-v37';
+const CACHE = 'canzoniere-v39';
 const CORE = [
   './',
   './index.html',
@@ -8,6 +8,7 @@ const CORE = [
   './src/app.js',
   './src/chordpro.js',
   './src/tuner.js',
+  './src/importer.js',
   './songs.json',
   './icons/icon-192.png',
   './icons/icon-512.png',

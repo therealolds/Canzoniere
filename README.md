@@ -24,6 +24,18 @@ Poi apri <http://localhost:8123> nel browser.
 Crea i `.cho`, svuota `tbd.txt` e rigenera l'indice; con `--dry-run` mostra
 solo l'anteprima. Le istruzioni sono in cima a `tbd.txt`.
 
+**Dal sito (Strumenti → Importa canzone):** incolla il testo copiato da un sito
+di accordi, oppure apri un PDF (cerchi la canzone fra le pagine e la scegli),
+correggi a mano il ChordPro guardando l'anteprima, compila titolo/categoria e
+scarica il JSON (anche più canzoni insieme). Poi:
+```sh
+py scripts/add_songs.py canzoni-nuove.json
+```
+crea i `.cho` in `songs/` e rigenera l'indice. Il lettore PDF (pdf.js) si
+scarica da internet la prima volta che apri un PDF; il resto funziona offline.
+La conversione è la stessa di `add_songs.py` (copiata in `src/importer.js`):
+se cambi le regole in uno, cambiale anche nell'altro.
+
 **A mano:**
 
 1. Crea un file in `songs/`, es. `songs/nome-canzone.cho` (nome file = slug URL).
@@ -73,6 +85,7 @@ index.html            pagina principale
 src/
   app.js              routing, ricerca, vista canzone, toggle/trasposizione
   chordpro.js         parser + trasposizione italiana + rendering (nessuna dipendenza)
+  importer.js         conversione testo/PDF -> ChordPro per «Importa canzone»
   style.css           stile
 songs/                una canzone per file .cho  ← QUI si aggiungono i canti
 songs.json            indice generato (NON modificare a mano)

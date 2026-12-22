@@ -18,9 +18,12 @@ unless --force), is removed from tbd.txt, and songs.json is rebuilt.
     py scripts/add_songs.py --dry-run     # print the .cho files, write nothing
     py scripts/add_songs.py other.txt     # read another file
     py scripts/add_songs.py --force       # overwrite songs that already exist
+    py scripts/add_songs.py canzoni.json  # add the songs downloaded from the
+                                          # site's "Importa canzone" page
 
 Standard library only.
 """
+import json
 import re
 import sys
 import unicodedata
@@ -130,7 +133,7 @@ LABELS = {
 }
 LABEL_RE = re.compile(
     r"^\s*(?P<open>[\[(])?\s*(?P<word>" + "|".join(sorted(map(re.escape, LABELS), key=len, reverse=True))
-    + r")\b(?P<dot>\.)?\s*\d*\s*(?P<rep>x\s*\d+|\(x\s*\d+\))?\s*(?P<close>[\])])?\s*(?P<colon>:)?\s*",
+    + r")\b(?P<dot>\.)?\s*\d*\s*(?P<rep>x\s*\d+|\(x\s*\d+\)|\(\s*\d+\s*v\s*\))?\s*(?P<close>[\])])?\s*(?P<colon>:)?\s*",
     re.I,
 )
 PAGE_RE = re.compile(r"^\s*(?:page|pagina|pag\.?)\s*\d+\s*(?:/|di|of)\s*\d+\s*$", re.I)
@@ -150,7 +153,7 @@ def label(line):
         return None  # a lyric that starts with "Solo", "Fine"...
     text = LABELS[word]
     if text and m.group("rep"):
-        text += " " + re.sub(r"\s", "", m.group("rep"))
+        text += " x" + re.search(r"\d+", m.group("rep")).group()
     return text, is_rit, bracketed, m.end()
 
 
@@ -361,12 +364,46 @@ def make_song(title, artist, cats, body_text):
     return "\n".join(head) + "\n\n" + body + "\n"
 
 
+def add_json(path, dry, force):
+    """Songs downloaded from the site's "Importa canzone" page: a list of
+    songs.json entries, each already a full .cho in its "body"."""
+    data = json.loads(read_inbox(path))
+    added = []
+    for song in data if isinstance(data, list) else [data]:
+        body = song.get("body", "")
+        title = song.get("title") or build_index.parse_meta(body)["title"]
+        slug = slugify(song.get("slug") or title)
+        if not slug or not body.strip():
+            print(f"!!! {title or '(senza titolo)'}: manca il titolo o il testo")
+            continue
+        dest = SONGS / f"{slug}.cho"
+        if dest.exists() and not force:
+            print(f"!!! {title}: esiste già songs/{dest.name} (usa --force per sostituirla)")
+            continue
+        if dry:
+            print(f"----- songs/{dest.name} -----\n{body}")
+        else:
+            dest.write_text(body.rstrip("\n") + "\n", encoding="utf-8")
+            print(f"+ songs/{dest.name}  ({title})")
+        added.append(dest)
+    if dry:
+        print("(--dry-run: non ho scritto niente)")
+    elif added:
+        build_index.main()
+        print("Controlla le canzoni sul sito, poi commit + push.")
+
+
 def main():
     args = sys.argv[1:]
     dry = "--dry-run" in args
     force = "--force" in args
     files = [a for a in args if not a.startswith("--")]
     inbox = Path(files[0]) if files else INBOX
+    if inbox.suffix.lower() == ".json":
+        if not inbox.exists():
+            sys.exit(f"Non trovo {inbox}")
+        add_json(inbox, dry, force)
+        return
     if not inbox.exists():
         inbox.write_text(TEMPLATE, encoding="utf-8")
         print(f"Creato {inbox}: incollaci le canzoni e rilancia.")
